@@ -99,11 +99,42 @@ app.get('/events', async (req, res) => {
     }
 });
 
+app.get('/events/:id', async (req, res) => {
+    try {
+        const id = parseInt(req.params.id);
+        const event = await EventService.getEventById(id);
+
+        if (!event) {
+            return res.status(404).json({ error: 'Event not found' });
+        }
+
+        res.json(event);
+    } catch (error: any) {
+        res.status(500).json({ error: error.message });
+    }
+});
+
 app.get('/events/:id/seats', async (req, res) => {
     try {
         const eventId = parseInt(req.params.id);
         const seats = await BookingService.getSeats(eventId);
         res.json(seats);
+    } catch (error: any) {
+        res.status(500).json({ error: error.message });
+    }
+});
+
+import { AdminService } from './services/AdminService';
+
+app.post('/admin/seed', async (req, res) => {
+    try {
+        const { reset } = req.body; // Expects JSON { "reset": true/false }
+
+        // Run seed in background or await? 
+        // 10k users might take a second, so awaiting is fine for now.
+        const result = await AdminService.seedDatabase(reset === true);
+
+        res.json(result);
     } catch (error: any) {
         res.status(500).json({ error: error.message });
     }
