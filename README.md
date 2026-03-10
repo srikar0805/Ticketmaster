@@ -1,4 +1,4 @@
-# 🎫 Ticketmaster Clone
+# 🎫 Ticketmaster
 
 > **A high-concurrency, flash-sale ready ticket booking system.**
 
