@@ -17,11 +17,6 @@ app.get('/health', (req, res) => {
     res.json({ status: 'healthy', timestamp: new Date() });
 });
 
-// Import BookingService (this assumes you will have the import at top of file, 
-// I will use replace_file_content separately for imports if needed or just use require inline for simplicity in this edit block 
-// or I can assume user will auto-fix imports. I'll add the import in a 2nd tool call or just put the import here if I can match the top of file?
-// Actually, let's just add the routes here and add the import in the next tool call for safety.)
-
 // Temporary routes for testing (Usually these would be in a controller/router file)
 import { BookingService } from './services/BookingService';
 
