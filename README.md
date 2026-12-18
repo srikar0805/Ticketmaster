@@ -1,180 +1,112 @@
-# 🎫 Ticketmaster
+# Seat Reservation Engine
 
-> **A high-concurrency, flash-sale ready ticket booking system.**
+A ticket booking backend for studying what happens when many requests try to book the same seats at once. It compares two ways to stop a seat from being sold twice: optimistic locking in PostgreSQL and a per-seat lock in Redis.
 
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Status](https://img.shields.io/badge/status-active-success.svg)
-![Stack](https://img.shields.io/badge/stack-PERN-orange.svg)
+Built with AI coding tools. Srikar Kolli designed the system and directed the build.
 
-This project is a full-stack proof-of-concept designed to handle the extreme load of "flash sale" events (like a Taylor Swift concert), where thousands of users compete for the same seats simultaneously. It solves the classic "Double Booking" problem using advanced concurrency control mechanisms.
+## Architecture
 
-## 🏗️ System Architecture
-
-The system mimics a real-world microservices-ready architecture:
+One Express app in TypeScript, with booking, event, queue and admin logic split into four service classes (`BookingService`, `EventService`, `QueueService`, `AdminService`). PostgreSQL stores users, events, seats and bookings. Redis holds the per-seat booking locks and the waiting-room access tokens. Kafka carries waiting-room join messages. The client is a single-page React app on Vite with Tailwind CSS, Zustand for the cart and TanStack Query for server state.
 
 ```mermaid
 graph TD
-    User[User Client] -->|HTTP/REST| API[Express API Gateway]
-    API -->|Read/Write| DB[(PostgreSQL Primary)]
-    API -->|Distributed Lock| Redis[(Redis Cache)]
-    API -->|Traffic Throttling| Kafka[Apache Kafka]
-    
-    subgraph "Concurrency Control"
-        DB -- Optimistic Locking --> Version[Version Column]
-        Redis -- Pessimistic Locking --> Lock[Key-Value Lock]
-    end
+    Client[React client] -->|REST| API[Express API]
+    API -->|reads and version-checked writes| DB[(PostgreSQL)]
+    API -->|per-seat SET NX lock| Redis[(Redis)]
+    API -->|waiting-room join| Kafka[Kafka]
+    Kafka -->|consumer issues access token| Redis
 ```
 
----
+Docker Compose runs PostgreSQL, Redis, Zookeeper and Kafka. The API and the client run locally with npm.
 
-## 🚀 Key Features
+## How double booking is prevented
 
-### 1. Concurrency Control Strategies
-We implement two distinct strategies to prevent race conditions:
+### Optimistic locking: `POST /book/optimistic` and `POST /book/batch`
 
-*   **Optimistic Locking (Default)**:
-    *   Uses a `version` column in the PostgreSQL `seats` table.
-    *   **How it works**: When updating a seat, the query checks if the `version` matches the one read at the start of the transaction.
-    *   **Pros**: High performance, no database locks held during "thinking time".
-    *   **Cons**: Higher failure rate for users under extreme contention (retries needed).
+Each seat row has a `version` column. A booking reads the seat, then updates it only where the version still matches the one it read, so a stale write fails and the API answers `409 Conflict`. `/book/batch` books multiple seats in one transaction and rolls back if any of them fails, which is what the client's cart uses.
 
-*   **Pessimistic / Distributed Locking**:
-    *   Uses **Redis** `SETNX` (Set if Not Exists) to acquire a lock on a specific `seatId`.
-    *   **How it works**: Before touching the DB, the server asks Redis "Can I hold this seat?". If yes, it proceeds; otherwise, it errors immediately.
-    *   **Pros**: Guarantees simple first-come-first-served order.
-    *   **Cons**: Can be slower due to extra network hop; "holding" seats can reduce throughput if users abandon carts.
+### Redis lock: `POST /book/redis-lock`
 
-### 2. Virtual Waiting Room (Queue)
-*   Powered by **Apache Kafka**.
-*   Users join a queue (`POST /queue/join`) and poll for status.
-*   Protects the main database from being overwhelmed during traffic spikes.
+Takes a lock on the seat with `SET NX` and a 5-second expiry, books the seat, then releases the lock. This route costs an extra round trip to Redis on every booking. It does not check the seat's `version` column, so it is not safe to mix with the optimistic routes against the same seats.
 
-### 3. Interactive Seat Map
-*   **Visual Editor**: Canvas/SVG-like grid showing real-time availability.
-*   **Batch Selection**: Select multiple seats and checkout in a single atomic transaction.
+### Waiting room: `POST /queue/join` and `GET /queue/status`
 
----
+Joining publishes a message to Kafka. The consumer currently grants a 5-minute access token as soon as it reads the message, and the booking routes do not check that token yet, so the waiting room shows the flow but does not limit who can book.
 
-## 🛠️ Tech Stack
+## Load test
 
-| Component | Technology | Description |
-| :--- | :--- | :--- |
-| **Frontend** | React + Vite | Fast, client-side SPA with standard implementations. |
-| **Styling** | TailwindCSS | Utility-first CSS for rapid UI development. |
-| **State** | Zustand + Query | Managing cart state and server-state caching. |
-| **Backend** | Node.js + Express | Lightweight REST API. |
-| **Database** | PostgreSQL | Relational data with ACID compliance. |
-| **Caching** | Redis | Fast in-memory store for distributed locks. |
-| **Messaging** | Apache Kafka | Event streaming for queue management. |
+```bash
+npm run test:load
+```
 
----
+`src/scripts/loadTest.ts` sends 10,000 booking requests to `/book/optimistic` for 100 seats, each request picking a random seat, all started together with `Promise.all` from one Node process. It then queries the bookings table for any seat booked more than once and checks that no more than 100 seats were booked. Rejected requests come back as `409 Conflict`, which is the expected result under this much contention. This is a single-process demo; the script itself points to k6 or artillery for real distributed load.
 
-## 🔌 API Reference
+## Known limitations
+
+- No authentication. The booking routes take `userId` from the request body, and `POST /admin/seed` is open.
+- The `bookings` table has no `UNIQUE (seat_id)` constraint. The version check, and the load test's SQL check, are what keep one booking per seat.
+- The Redis lock is released by reading the key, comparing it to the `userId` and deleting it. That sequence is not atomic, so a request that runs past the 5-second expiry can delete a lock another request now holds. A per-request token with a Lua compare-and-delete would fix it.
+- Error messages are returned to the client as they are.
+- There are no automated tests yet. Jest is configured but unused.
+
+## API reference
 
 ### Events
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/events` | List all available events. |
-| `GET` | `/events/:id` | Get details for a specific event. |
-| `GET` | `/events/:id/seats` | Get real-time seat map for an event. |
+| `GET` | `/events` | List events. |
+| `GET` | `/events/:id` | Get one event. |
+| `GET` | `/events/:id/seats` | Get the seat map for an event. |
 
 ### Booking
 | Method | Endpoint | Body | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/book/batch` | `{ userId, seatIds[] }` | **Recommended**. Atomically book multiple seats. |
-| `POST` | `/book/optimistic` | `{ userId, seatId }` | Book a single seat using DB versioning. |
-| `POST` | `/book/redis-lock` | `{ userId, seatId }` | Book a single seat using Redis locks. |
+| `POST` | `/book/batch` | `{ userId, seatIds[] }` | Book multiple seats in one transaction. |
+| `POST` | `/book/optimistic` | `{ userId, seatId }` | Book one seat with the version check. |
+| `POST` | `/book/redis-lock` | `{ userId, seatId }` | Book one seat with a Redis lock. |
 
 ### Queue
 | Method | Endpoint | Body | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/queue/join` | `{ userId, eventId }` | Enter the waiting room. |
-| `GET` | `/queue/status` | `?userId=...` | Check if it's your turn. |
+| `POST` | `/queue/join` | `{ userId, eventId }` | Join the waiting room. |
+| `GET` | `/queue/status` | `?userId=...&eventId=...` | Check for an access token. |
 
----
+### Other
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Health check. |
+| `POST` | `/admin/seed` | Seed sample events and seats (no authentication). |
 
-## 💾 Database Schema
+## Database schema
 
-**`events`**
-*   `id`: Primary Key
-*   `name`, `date`, `total_tickets`
+See `src/db/schema.sql`.
 
-**`seats`**
-*   `id`: Primary Key
-*   `event_id`: FK to Events
-*   `row`, `number`: Position
-*   `status`: 'available' | 'booked' | 'hold'
-*   `version`: **Integer** (Crucial for Optimistic Locking)
+- `users`: `id`, `email` (unique), `created_at`
+- `events`: `id`, `name`, `date`, `location`, `price`, `total_tickets`, `available_tickets`, `created_at`
+- `seats`: `id`, `event_id`, `row`, `number`, `status` (`available`, `booked` or `held`), `version`, unique on `(event_id, row, number)`
+- `bookings`: `id`, `user_id`, `seat_id`, `status`, `created_at`
 
-**`bookings`**
-*   `id`, `user_id`, `seat_id`, `created_at`
+## Setup
 
----
+Prerequisites: Node.js 18 or newer, Docker and Docker Compose.
 
-## 📦 Installation & Setup
-
-### Prerequisites
-*   Node.js v18+
-*   Docker & Docker Compose
-
-### 1. Start Infrastructure
-Spin up Postgres, Redis, and Kafka in containers.
 ```bash
+# 1. Start PostgreSQL, Redis, Zookeeper and Kafka
 docker-compose up -d
-```
 
-### 2. Backend Setup
-```bash
-# Install dependencies
+# 2. Backend: install, create the tables and seed 10,000 test users, then start on port 3000
 npm install
-
-# Initialize Database (Create tables & Seed data)
 npm run db:init
-
-# Start Server (Port 3000)
 npm run dev
-```
 
-### 3. Frontend Setup
-```bash
+# 3. Client: start the Vite dev server on port 5173 (it proxies API calls to port 3000)
 cd client
-
-# Install dependencies
 npm install
-
-# Start Dev Server (Port 5173)
 npm run dev
 ```
 
----
+## Troubleshooting
 
-## 🧪 Performance & Load Testing
-
-We include a script to simulate **10,000 concurrent users** trying to buy the same 100 tickets.
-
-1.  **Configure Test**: Edit `src/scripts/loadTest.ts` to adjust user count.
-2.  **Run Test**:
-    ```bash
-    npm run test:load
-    ```
-3.  **Analyze Results**: Look for `409 Conflict` errors—these are *good*! They mean the system successfully prevented double bookings.
-
----
-
-## 🐛 Troubleshooting
-
-**"Kafka Connection Error" in console?**
-*   If you aren't using the Queue features, you can ignore this.
-*   Ensure Docker container `kafka` is running: `docker ps`.
-
-**"Relation does not exist" error?**
-*   You likely haven't initialized the DB. Run `npm run db:init`.
-
-**Frontend "Unable to load movies"?**
-*   Ensure Backend is running on port 3000.
-*   Check if the Proxy in `vite.config.ts` is correctly pointing to `http://localhost:3000`.
-
----
-
-## 📜 License
-MIT
+- **Kafka connection error in the console:** ignore it if you are not using the waiting room, or check that the `kafka` container is running with `docker ps`.
+- **"Relation does not exist":** the tables are missing. Run `npm run db:init`.
+- **The client cannot load events:** make sure the backend is running on port 3000 and that the proxy in `client/vite.config.ts` points to `http://localhost:3000`.
